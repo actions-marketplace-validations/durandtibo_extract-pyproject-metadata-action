@@ -1,39 +1,115 @@
-# Composite action shared by every workflow that needs package metadata from
-# pyproject.toml (build.yaml, test-package-extras.yaml, nightly-package.yaml,
-# test-deps.yaml). Reads the project name, version, and the optional-extras
-# names directly from pyproject.toml's [project] and
-# [project.optional-dependencies] tables instead of a hardcoded/duplicated
-# list, so it can never drift from what `pip install "coola[extra]"` actually
-# installs. Requires the repository to already be checked out and a Python 3
-# interpreter to be available on PATH; on Python < 3.11 (no stdlib tomllib)
-# it installs the "tomli" backport on the fly.
+# Composite action that reads project metadata from a pyproject.toml: the
+# project name and version, the names of the optional-dependency extras, and
+# the version specifiers of selected dependencies. Reading them from the file
+# instead of a hardcoded or duplicated list keeps workflows (build, test
+# matrices, publish steps, ...) from drifting out of sync with what
+# `pip install` actually installs.
+#
+# The logic lives in the package src/extract_pyproject_metadata, started by scripts/run.sh;
+# this file only passes the inputs to the program (as the variables INPUT_*) and its output to
+# the action outputs ($GITHUB_OUTPUT).
+# Requires the repository to already be checked out and a Python 3.11+ interpreter
+# (python3 or python) to be available on PATH. Nothing is installed: the only dependency,
+# "packaging", is vendored. Linux and macOS runners are supported; Windows is not.
 
 name: Extract pyproject metadata
-description: Read the project name, version, and optional-dependency extra names from pyproject.toml
+description: Read the project name, version, optional-dependency extra names, and dependency version specifiers from pyproject.toml
 
 inputs:
   pyproject-path:
     description: Path to pyproject.toml
-    required: false
     default: pyproject.toml
+
   extra-values:
     description: >
       JSON array of additional values to prepend to the extras read from
       pyproject.toml, for callers that need a non-package value in the list
       too (e.g. '[""]' for a "no extra" baseline, or '["all"]').
-    required: false
     default: "[]"
+
+  dependencies:
+    description: >
+      JSON array of package names whose version specifier is looked up in
+      [project].dependencies, [project.optional-dependencies] and
+      [dependency-groups] (e.g. '["invoke-tasklib"]'). A name followed by "@"
+      and "project", `extra:<name>` or `group:<name>` is looked up there only
+      (e.g. '["pytest@group:dev"]'). A name that is not a valid package name
+      is an error.
+    default: "[]"
+
+  python-candidates:
+    description: >
+      JSON array of "major.minor" Python versions, without leading zeros, to choose from for the
+      python-versions output (e.g. '["3.11","3.12"]'); '[]' for no candidate
+    default: '["3.11","3.12","3.13","3.14","3.15"]'
+
+  strict:
+    description: >
+      Set to "true" to fail when there is any warning (a dynamic version, a
+      dependency that is not found, ...), instead of only reporting it ("true"
+      or "false")
+    default: "false"
 
 outputs:
   name:
     description: Project name, as declared in [project].name
     value: ${{ steps.metadata.outputs.name }}
+  normalized-name:
+    description: >
+      Project name normalized per PEP 503 (lowercase, with each run of "-", "_"
+      and "." replaced by a single "-"), for an index URL or pip install
+    value: ${{ steps.metadata.outputs.normalized-name }}
+  file-name:
+    description: >
+      Project name as it is written in the file names of wheels and sdists: the
+      normalized name with "_" instead of "-" (e.g. "my_package")
+    value: ${{ steps.metadata.outputs.file-name }}
   version:
     description: Project version, as declared in [project].version
     value: ${{ steps.metadata.outputs.version }}
+  normalized-version:
+    description: >
+      Project version in the canonical form of PEP 440 (e.g. "1.0rc1" for
+      "1.0-RC1"; empty if the version is dynamic)
+    value: ${{ steps.metadata.outputs.normalized-version }}
+  requires-python:
+    description: >
+      Python version specifier, as declared in [project].requires-python (empty
+      if not declared)
+    value: ${{ steps.metadata.outputs.requires-python }}
+  python-versions:
+    description: >
+      JSON array of the python-candidates allowed by requires-python (all of
+      them if requires-python is not declared), sorted ascending as numbers
+      and without duplicates, whatever the order of python-candidates
+    value: ${{ steps.metadata.outputs.python-versions }}
+  python-min:
+    description: >
+      First of the python-versions, the lowest (empty if there is none)
+    value: ${{ steps.metadata.outputs.python-min }}
+  python-max:
+    description: >
+      Last of the python-versions, the highest (empty if there is none)
+    value: ${{ steps.metadata.outputs.python-max }}
   extras:
     description: JSON array of extra names
     value: ${{ steps.metadata.outputs.extras }}
+  groups:
+    description: JSON array of dependency group names, from [dependency-groups]
+    value: ${{ steps.metadata.outputs.groups }}
+  dependency-specifiers:
+    description: >
+      JSON object mapping each requested package to its specifier (null if
+      not found, empty string if it has no specifier)
+    value: ${{ steps.metadata.outputs.dependency-specifiers }}
+  json:
+    description: >
+      JSON object with all the other outputs, the dependency_requirements (all the
+      requirements of each requested package, with their environment markers)
+      and the warnings, in one value (the names use "_" instead of "-"; the
+      arrays and objects are values, not strings), to pass the whole result to
+      another step or job
+    value: ${{ steps.metadata.outputs.json }}
 
 runs:
   using: composite
@@ -41,18 +117,9 @@ runs:
     - id: metadata
       shell: bash
       env:
-        PYPROJECT_PATH: ${{ inputs.pyproject-path }}
-        EXTRA_VALUES: ${{ inputs.extra-values }}
-      run: |
-        set -euo pipefail
-        python3 -c "import tomllib" 2>/dev/null || python3 -c "import tomli" 2>/dev/null || pip install --quiet --disable-pip-version-check tomli
-        metadata=$(python3 "$GITHUB_ACTION_PATH/scripts/extract_metadata.py" "$PYPROJECT_PATH" "$EXTRA_VALUES")
-
-        name=$(jq -r '.name' <<< "$metadata")
-        version=$(jq -r '.version' <<< "$metadata")
-        extras=$(jq -c '.extras' <<< "$metadata")
-
-        echo "📦 name=$name version=$version extras=$extras"
-        echo "name=$name" >> "$GITHUB_OUTPUT"
-        echo "version=$version" >> "$GITHUB_OUTPUT"
-        echo "extras=$extras" >> "$GITHUB_OUTPUT"
+        INPUT_PYPROJECT_PATH: ${{ inputs.pyproject-path }}
+        INPUT_EXTRA_VALUES: ${{ inputs.extra-values }}
+        INPUT_DEPENDENCIES: ${{ inputs.dependencies }}
+        INPUT_PYTHON_CANDIDATES: ${{ inputs.python-candidates }}
+        INPUT_STRICT: ${{ inputs.strict }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/run.sh"

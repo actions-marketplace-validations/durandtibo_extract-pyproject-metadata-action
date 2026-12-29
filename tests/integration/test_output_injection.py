@@ -1,0 +1,164 @@
+"""Tests that a hostile value from ``pyproject.toml`` cannot forge
+outputs or workflow commands.
+
+The values of the file reach two places: ``$GITHUB_OUTPUT`` and the log
+(workflow commands read from stdout). Each test builds a value that
+tries to end its container and start something else, then reads the
+result back.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+
+import pytest
+
+from extract_pyproject_metadata.github import (
+    format_log_line,
+    format_outputs,
+    write_github_output,
+)
+from extract_pyproject_metadata.inputs import parse_inputs
+from extract_pyproject_metadata.report import build_report
+from tests.helpers import run_main
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from extract_pyproject_metadata.types import Inputs
+
+HOSTILE_VALUES = [
+    "plain",
+    "",
+    "line 1\nline 2",
+    "carriage\rreturn",
+    "windows\r\nline break",
+    "::error::forged error",
+    "first line\n::add-mask::secret",
+    "::set-output name=name::forged",
+    "name<<EOF\nforged\nEOF",
+    "EOF",
+    "ghadelimiter_",
+    "%0A%0D%25",
+    "<script>alert(1)</script> | | `code` [link](http://x) _em_ *b*",
+    "unicode: é ☕ 😀 \u2028 \u0085",
+    "a" * 100_000,
+]
+
+
+def parse_github_output(content: str) -> dict[str, str]:
+    """Parse a ``$GITHUB_OUTPUT`` file like the runner:
+
+    ``name<<delimiter`` blocks.
+    """
+    outputs: dict[str, str] = {}
+    lines = content.split("\n")
+    index = 0
+    while index < len(lines) - 1:  # the file ends with a line break
+        name, separator, delimiter = lines[index].partition("<<")
+        assert separator, f"not a name<<delimiter line: {lines[index]!r}"
+        end = lines.index(delimiter, index + 1)
+        assert name not in outputs, f"duplicate output {name!r}"
+        outputs[name] = "\n".join(lines[index + 1 : end])
+        index = end + 1
+    return outputs
+
+
+@pytest.mark.parametrize("value", HOSTILE_VALUES)
+def test_write_github_output_round_trips_a_hostile_value(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "output"
+
+    write_github_output(str(path), {"before": "1", "hostile": value, "after": "2"})
+
+    content = path.read_bytes().decode("utf-8")
+    assert parse_github_output(content) == {"before": "1", "hostile": value, "after": "2"}
+
+
+def test_write_github_output_picks_another_delimiter_when_the_value_contains_it(
+    tmp_path: Path,
+) -> None:
+    delimiters = iter(["DELIM", "DELIM", "OTHER"])
+    path = tmp_path / "output"
+    value = "first\nDELIM\n::error::forged"
+
+    write_github_output(str(path), {"key": value}, lambda: next(delimiters))
+
+    content = path.read_text(encoding="utf-8")
+    assert content == f"key<<OTHER\n{value}\nOTHER\n"
+    assert parse_github_output(content) == {"key": value}
+
+
+def test_write_github_output_picks_another_delimiter_when_the_key_contains_it(
+    tmp_path: Path,
+) -> None:
+    delimiters = iter(["DELIM", "OTHER"])
+    path = tmp_path / "output"
+
+    write_github_output(str(path), {"keyDELIM": "value"}, lambda: next(delimiters))
+
+    assert path.read_text(encoding="utf-8") == "keyDELIM<<OTHER\nvalue\nOTHER\n"
+
+
+def hostile_pyproject(tmp_path: Path) -> Path:
+    """Write a pyproject.toml whose free-text values are all hostile."""
+    hostile = "x\n::error::forged\r\n::add-mask::secret\n::set-output name=a::b"
+    quoted = json.dumps(hostile)
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        "[project]\n"
+        'name = "a"\n'
+        'version = "1"\n'
+        f"requires-python = {json.dumps('>=3.11' + hostile)}\n"
+        f"[project.optional-dependencies]\n{quoted} = []\n"
+        f"[dependency-groups]\n{quoted} = []\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_stdout_has_only_the_workflow_commands_of_the_script(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = hostile_pyproject(tmp_path)
+    output = tmp_path / "output"
+
+    status = run_main(["--github-output", str(output), str(path), "[]"])
+
+    assert status == 0
+    lines = capsys.readouterr().out.splitlines()
+    summaries = [line for line in lines if line.startswith("📦 ")]
+    warnings = [line for line in lines if line.startswith("::warning file=")]
+    assert len(summaries) == 1
+    assert len(summaries) + len(warnings) == len(lines)  # nothing else, in particular no `::error`
+    assert warnings  # the invalid license and requires-python
+    assert not any(line.startswith(("::error", "::add-mask", "::set-output")) for line in lines)
+
+
+def test_the_output_file_of_a_hostile_pyproject_reads_back_unchanged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = hostile_pyproject(tmp_path)
+    output = tmp_path / "output"
+
+    assert run_main(["--github-output", str(output), str(path), "[]"]) == 0
+
+    capsys.readouterr()
+    expected = format_outputs(build_report(_inputs(path)))
+    assert parse_github_output(output.read_bytes().decode("utf-8")) == expected
+    assert expected["requires-python"].startswith(">=3.11x\n::error::forged\r\n")
+
+
+def _inputs(path: Path) -> Inputs:
+    """Parse the inputs of the action, with the defaults."""
+    return parse_inputs({"pyproject-path": str(path)})
+
+
+def test_the_log_line_of_a_hostile_pyproject_is_a_single_line(tmp_path: Path) -> None:
+    path = hostile_pyproject(tmp_path)
+    outputs = format_outputs(build_report(_inputs(path)))
+
+    line = format_log_line(outputs)
+
+    assert "\n" not in line
+    assert "\r" not in line

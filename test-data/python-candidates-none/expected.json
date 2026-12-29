@@ -1,0 +1,22 @@
+{
+  "name": "py-pkg",
+  "normalized_name": "py-pkg",
+  "file_name": "py_pkg",
+  "version": "0.4.0",
+  "normalized_version": "0.4.0",
+  "requires_python": ">=3.10,<4",
+  "extras": [],
+  "groups": [],
+  "python_versions": [],
+  "python_min": "",
+  "python_max": "",
+  "dependency_specifiers": {},
+  "dependency_requirements": {},
+  "warnings": [
+    {
+      "code": "no-python-version",
+      "message": "no python-candidates version satisfies [project].requires-python ('>=3.10,<4'): python-versions is empty, and a job matrix built from it is rejected by GitHub"
+    }
+  ],
+  "schema_version": 1
+}
